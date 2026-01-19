@@ -1,41 +1,260 @@
+"""
+Keyhole: A multi-stage LLM query pipeline for generating high-quality answers.
+
+This module implements a sophisticated query pipeline that:
+1. Improves/rewrites the user's initial query into multiple variations
+2. Generates answers for each variation in parallel
+3. Evaluates and scores each answer
+4. Uses tie-breaker tournaments (ELO-style) when scores are equal
+5. Optionally runs "overdrive" cycles to iteratively refine the best answer
+
+Supports multiple modes:
+- Standard Mode: Evaluates answers against the original query
+- Creative Mode: Evaluates answers against the improved queries (allows drift)
+- Code Mode: Uses specialized prompts for code generation tasks
+- Comparison Mode: Saves results from each overdrive level for analysis
+"""
+
 import os
 import asyncio
 import re
 import random
+import sys
+import threading
+import time
 from typing import List, Tuple
 
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
 
-# Configuration
+from prompts import PROMPTS
+
+
+# =============================================================================
+# TERMINAL DISPLAY UTILITIES
+# =============================================================================
+
+class Display:
+    """
+    Dynamic terminal display with subtle animations and visual hierarchy.
+    Uses Unicode symbols for a polished, professional appearance.
+    """
+    
+    # Spinner frames for async operations
+    SPINNER_FRAMES = [".", "..", "...", "....", ".....", "......"]
+    SPINNER_FAST = ["|", "/", "-", "\\"]
+    SPINNER_DOTS = ["   ", ".  ", ".. ", "..."]
+    
+    # Box-drawing characters
+    BOX_H = "─"
+    BOX_V = "│"
+    BOX_TL = "┌"
+    BOX_TR = "┐"
+    BOX_BL = "└"
+    BOX_BR = "┘"
+    BOX_T = "┬"
+    BOX_B = "┴"
+    BOX_L = "├"
+    BOX_R = "┤"
+    
+    # Status symbols
+    SYM_ARROW = ">"
+    SYM_CHECK = "*"
+    SYM_WARN = "!"
+    SYM_ERROR = "x"
+    SYM_INFO = "-"
+    SYM_BULLET = "o"
+    SYM_STAR = "*"
+    SYM_PROGRESS = "#"
+    
+    def __init__(self):
+        self._spinner_active = False
+        self._spinner_thread = None
+        self._spinner_message = ""
+        self._lock = threading.Lock()
+    
+    @staticmethod
+    def clear_line():
+        """Clear the current line."""
+        sys.stdout.write("\r" + " " * 80 + "\r")
+        sys.stdout.flush()
+    
+    @staticmethod
+    def header(title: str, width: int = 60):
+        """Print a styled section header."""
+        padding = (width - len(title) - 2) // 2
+        line = Display.BOX_H * width
+        print(f"\n{Display.BOX_TL}{line}{Display.BOX_TR}")
+        print(f"{Display.BOX_V}{' ' * padding}{title}{' ' * (width - padding - len(title))}{Display.BOX_V}")
+        print(f"{Display.BOX_BL}{line}{Display.BOX_BR}")
+    
+    @staticmethod
+    def subheader(title: str, char: str = "-"):
+        """Print a subtle subheader."""
+        print(f"\n{char * 3} {title} {char * (50 - len(title))}")
+    
+    @staticmethod
+    def stage(name: str, detail: str = ""):
+        """Print a pipeline stage marker."""
+        detail_str = f" ({detail})" if detail else ""
+        print(f"\n{Display.SYM_ARROW} {name}{detail_str}")
+    
+    @staticmethod
+    def status(message: str, symbol: str = None):
+        """Print a status message with optional symbol."""
+        sym = symbol if symbol else Display.SYM_INFO
+        print(f"  {sym} {message}")
+    
+    @staticmethod
+    def success(message: str):
+        """Print a success message."""
+        print(f"  {Display.SYM_CHECK} {message}")
+    
+    @staticmethod
+    def warn(message: str):
+        """Print a warning message."""
+        print(f"  {Display.SYM_WARN} {message}")
+    
+    @staticmethod
+    def error(message: str):
+        """Print an error message."""
+        print(f"  {Display.SYM_ERROR} {message}")
+    
+    @staticmethod
+    def progress_bar(current: int, total: int, width: int = 30, prefix: str = ""):
+        """Print a progress bar."""
+        filled = int(width * current / total)
+        bar = Display.SYM_PROGRESS * filled + "." * (width - filled)
+        percent = current / total * 100
+        sys.stdout.write(f"\r  {prefix}[{bar}] {current}/{total} ({percent:.0f}%)")
+        sys.stdout.flush()
+        if current >= total:
+            print()
+    
+    @staticmethod
+    def table_row(items: List[str], widths: List[int] = None):
+        """Print a formatted table row."""
+        if widths is None:
+            widths = [15] * len(items)
+        row = Display.BOX_V
+        for item, width in zip(items, widths):
+            row += f" {str(item):<{width}} {Display.BOX_V}"
+        print(row)
+    
+    @staticmethod
+    def divider(char: str = "-", width: int = 60):
+        """Print a divider line."""
+        print(char * width)
+    
+    def start_spinner(self, message: str, frames: List[str] = None):
+        """Start an animated spinner in a background thread."""
+        # Stop any existing spinner first
+        if self._spinner_active:
+            self.stop_spinner()
+        
+        if frames is None:
+            frames = self.SPINNER_DOTS
+        
+        self._spinner_active = True
+        self._spinner_message = message
+        
+        def spin():
+            idx = 0
+            try:
+                while self._spinner_active:
+                    with self._lock:
+                        if not self._spinner_active:
+                            break
+                        frame = frames[idx % len(frames)]
+                        sys.stdout.write(f"\r  {Display.SYM_ARROW} {self._spinner_message}{frame}")
+                        sys.stdout.flush()
+                    idx += 1
+                    time.sleep(0.15)
+            except Exception:
+                pass  # Silently handle any output errors
+        
+        self._spinner_thread = threading.Thread(target=spin, daemon=True)
+        self._spinner_thread.start()
+    
+    def stop_spinner(self, final_message: str = None):
+        """Stop the spinner and optionally print a final message."""
+        self._spinner_active = False
+        if self._spinner_thread and self._spinner_thread.is_alive():
+            self._spinner_thread.join(timeout=0.3)
+        self._spinner_thread = None
+        self.clear_line()
+        if final_message:
+            print(f"  {Display.SYM_CHECK} {final_message}")
+    
+    @staticmethod
+    def result_box(title: str, content: str, score: float = None, width: int = 60):
+        """Print content in a styled result box."""
+        line = Display.BOX_H * width
+        score_str = f" [Score: {score:.1f}]" if score is not None else ""
+        print(f"\n{Display.BOX_TL}{line}{Display.BOX_TR}")
+        print(f"{Display.BOX_V} {title}{score_str}{' ' * (width - len(title) - len(score_str) - 1)}{Display.BOX_V}")
+        print(f"{Display.BOX_L}{line}{Display.BOX_R}")
+        
+        # Print content with word wrap
+        for line_content in content.split('\n'):
+            while len(line_content) > width - 2:
+                print(f"{Display.BOX_V} {line_content[:width-2]} {Display.BOX_V}")
+                line_content = line_content[width-2:]
+            print(f"{Display.BOX_V} {line_content:<{width-1}}{Display.BOX_V}")
+        
+        print(f"{Display.BOX_BL}{Display.BOX_H * width}{Display.BOX_BR}")
+    
+    @staticmethod
+    def tournament_bracket(standings: List[Tuple[int, int, int]], winner_idx: int):
+        """
+        Display tournament results as a bracket-style visualization.
+        standings: List of (rank, answer_idx, wins)
+        """
+        print(f"\n  {Display.BOX_TL}{Display.BOX_H * 28}{Display.BOX_TR}")
+        print(f"  {Display.BOX_V}  Tournament Standings      {Display.BOX_V}")
+        print(f"  {Display.BOX_L}{Display.BOX_H * 28}{Display.BOX_R}")
+        
+        for rank, idx, wins in standings:
+            marker = " << WINNER" if idx == winner_idx else ""
+            bar_len = min(wins, 12)
+            bar = Display.SYM_PROGRESS * bar_len + "." * (12 - bar_len)
+            print(f"  {Display.BOX_V}  #{rank} Answer {idx+1:2d} [{bar}] {wins:2d}w{marker:<10}{Display.BOX_V}")
+        
+        print(f"  {Display.BOX_BL}{Display.BOX_H * 28}{Display.BOX_BR}")
+
+
+# Global display instance
+display = Display()
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
 CONFIG = {
+    # Number of parallel query variations/answer generations per stage
     "NUM_PARALLEL_CALLS": 7,
+    
+    # Enable verbose debug output
     "DEBUG": True,
 
-    # Model Configuration Per Stage
+    # Model Configuration Per Stage (fallback defaults, overridden at runtime)
     "MODELS": {
-        # For rewriting the initial query and for overdrive cycles.
-        "IMPROVEMENT": "gemini-2.5-pro",
-
-        # For generating the main answers from the improved queries.
-        "ANSWER_GENERATION": "gemini-2.5-flash",
-
-        # For scoring answers. Should be a powerful, analytical model.
-        "EVALUATION": "gemini-2.5-pro",
-
-        # For head-to-head comparison in case of a tie.
-        "TIE_BREAKER": "gemini-2.5-pro",
+        "IMPROVEMENT": "gemini-2.5-pro",      # Query rewriting and overdrive refinement
+        "ANSWER_GENERATION": "gemini-2.5-flash",  # Main answer generation
+        "EVALUATION": "gemini-2.5-pro",       # Answer scoring (analytical)
+        "TIE_BREAKER": "gemini-2.5-pro",      # Head-to-head comparison
     },
 
+    # Temperature settings per stage (higher = more creative, lower = more deterministic)
     "TEMPERATURES": {
-        "IMPROVEMENT": 1.1,    # Higher for creative query variations
-        "ANSWER": 1,       # Standard for generating content
-        "EVALUATION": 0.1,   # Lower for deterministic, consistent scoring
-        "TIE_BREAKER": 0.1,  # Lower for deterministic head-to-head comparison
+        "IMPROVEMENT": 1.1,   # Higher for creative query variations
+        "ANSWER": 1,          # Balanced for content generation
+        "EVALUATION": 0.1,    # Low for consistent scoring
+        "TIE_BREAKER": 0.1,   # Low for deterministic comparisons
     },
 
-    # Thinking Level Configuration (Gemini 3 Only)
+    # Thinking level for Gemini 3 models (LOW, MEDIUM, HIGH)
     "THINKING_LEVELS": {
         "IMPROVEMENT": "HIGH",
         "ANSWER": "HIGH",
@@ -43,44 +262,142 @@ CONFIG = {
         "TIE_BREAKER": "HIGH",
     },
     
-    # Timeout and Retry Configuration
+    # API call timeout settings (in seconds)
     "TIMEOUTS": {
-        "DEFAULT": 300,      # Default timeout in seconds (5 minutes)
-        "PRO_MODEL": 300,    # Longer timeout for Pro models (5 minutes)
+        "DEFAULT": 300,     # 5 minutes for standard models
+        "PRO_MODEL": 300,   # 5 minutes for Pro models
     },
+    
+    # Retry configuration with exponential backoff
     "RETRY": {
-        "MAX_ATTEMPTS": 3,           # Maximum retry attempts
-        "BASE_DELAY": 2,             # Base delay in seconds
-        "MAX_DELAY": 30,             # Maximum delay between retries
-        "EXPONENTIAL_BASE": 2,       # Exponential backoff multiplier
+        "MAX_ATTEMPTS": 3,        # Maximum number of retry attempts
+        "BASE_DELAY": 2,          # Initial delay between retries (seconds)
+        "MAX_DELAY": 30,          # Maximum delay cap (seconds)
+        "EXPONENTIAL_BASE": 2,    # Backoff multiplier (delay = base * multiplier^attempt)
     }
 }
 
 
+# =============================================================================
+# CONTENT EXTRACTION UTILITIES
+# =============================================================================
+
+def extract_code_from_markdown(content: str) -> str:
+    """
+    Extract code content from markdown code fences.
+    
+    LLMs often wrap code in markdown fences like ```html ... ``` even when asked
+    not to. This function extracts the actual code content.
+    
+    Args:
+        content: The raw LLM output that may contain markdown code fences
+    
+    Returns:
+        The extracted code content, or original content if no fences found
+    """
+    if not content:
+        return content
+    
+    # Pattern to match markdown code fences: ```language\n...content...\n```
+    # Captures the content inside the fences
+    code_fence_pattern = r'```(?:\w+)?\s*\n(.*?)```'
+    
+    matches = re.findall(code_fence_pattern, content, re.DOTALL)
+    
+    if matches:
+        # Return the largest code block (most likely the main content)
+        return max(matches, key=len).strip()
+    
+    # No code fence found - check if content starts with common preamble patterns
+    # and try to find where actual code begins
+    lines = content.split('\n')
+    
+    # Look for common code start indicators
+    code_start_patterns = [
+        r'^<!DOCTYPE',      # HTML
+        r'^<\?xml',         # XML
+        r'^<html',          # HTML
+        r'^{',              # JSON
+        r'^\[',             # JSON array
+        r'^#!',             # Shebang (scripts)
+        r'^import\s',       # Python/JS imports
+        r'^from\s+\w+\s+import', # Python imports
+        r'^package\s',      # Go/Java
+        r'^using\s',        # C#
+        r'^#include',       # C/C++
+        r'^def\s',          # Python function
+        r'^class\s',        # Python/JS class
+        r'^function\s',     # JS function
+        r'^const\s',        # JS const
+        r'^let\s',          # JS let
+        r'^var\s',          # JS var
+    ]
+    
+    for i, line in enumerate(lines):
+        for pattern in code_start_patterns:
+            if re.match(pattern, line.strip(), re.IGNORECASE):
+                # Found code start - return from here to end, trimming trailing explanation
+                code_content = '\n'.join(lines[i:])
+                # Try to trim trailing markdown/explanation (lines starting with ### or similar)
+                trimmed_lines = []
+                for code_line in code_content.split('\n'):
+                    # Stop if we hit a markdown header that's clearly explanation
+                    if re.match(r'^#{1,4}\s+\w', code_line):
+                        break
+                    trimmed_lines.append(code_line)
+                return '\n'.join(trimmed_lines).strip()
+    
+    # No patterns matched - return original content
+    return content.strip()
+
+
+# =============================================================================
+# QUERY PIPELINE
+# =============================================================================
+
 class QueryPipeline:
     """
-    A pipeline to ingest a query, improve it, generate answers,
-    evaluate them, break ties, and return the best one.
+    Multi-stage LLM pipeline for generating and selecting the best answer.
+    
+    Pipeline stages:
+        1. Improvement: Rewrite user query into multiple variations
+        2. Answer Generation: Generate answers for each variation in parallel
+        3. Evaluation: Score each answer (0-10 scale)
+        4. Tie-Breaker: ELO-style tournament if multiple answers have top score
+        5. Overdrive (optional): Iteratively refine the best answer
+    
+    Attributes:
+        client: The Google Generative AI client instance
     """
+    
     def __init__(self):
-        """Initializes the Gemini client."""
+        """
+        Initialize the pipeline with Gemini API client.
+        
+        Loads configuration from environment variables:
+            - GEMINI_API_KEY: Required API key for Google Generative AI
+            - KEYHOLE_DEBUG: Optional override for debug mode (1/true/yes to enable)
+        
+        Raises:
+            ValueError: If GEMINI_API_KEY is not set
+        """
         try:
             load_dotenv()
             api_key = os.getenv("GEMINI_API_KEY")
+            
+            # Allow environment variable to override debug setting
             debug_env = os.getenv("KEYHOLE_DEBUG", "")
             if debug_env:
                 CONFIG["DEBUG"] = debug_env.lower() in ("1", "true", "yes")
+            
             if not api_key:
                 raise ValueError("GEMINI_API_KEY environment variable not found.")
 
             self.client = genai.Client(api_key=api_key)
-            
-            # Create model instances on-the-fly for async calls
-            # with specific temperatures, so no default model is needed here.
-            print("Gemini client configured successfully.")
+            display.success("Gemini client initialized")
 
         except Exception as e:
-            print(f"[ERROR] Error during initialization: {e}")
+            display.error(f"Initialization failed: {e}")
             raise
 
     def _debug(self, message: str):
@@ -90,14 +407,27 @@ class QueryPipeline:
 
     async def _make_llm_call_async(self, prompt: str, temperature: float, model_name: str, thinking_level: str = None) -> str:
         """
-        A helper function to make a single asynchronous call to the Gemini API
-        using a specified model. Includes timeout handling and retry logic with
-        exponential backoff.
+        Make an async API call to Gemini with retry logic and timeout handling.
+        
+        Args:
+            prompt: The prompt text to send to the model
+            temperature: Sampling temperature (0.0-2.0)
+            model_name: Name of the Gemini model to use
+            thinking_level: For Gemini 3 models, the thinking level (LOW/MEDIUM/HIGH)
+        
+        Returns:
+            The model's text response, or empty string on failure
+        
+        Notes:
+            - Uses exponential backoff for retries on transient errors
+            - Pro models get longer timeout windows
+            - Automatically filters out non-text response parts (e.g., thought_signatures)
         """
-        # Determine timeout based on model type
+        # Pro models may need more time for complex reasoning
         is_pro_model = "pro" in model_name.lower()
         timeout = CONFIG["TIMEOUTS"]["PRO_MODEL"] if is_pro_model else CONFIG["TIMEOUTS"]["DEFAULT"]
         
+        # Unpack retry configuration
         retry_config = CONFIG["RETRY"]
         max_attempts = retry_config["MAX_ATTEMPTS"]
         base_delay = retry_config["BASE_DELAY"]
@@ -110,11 +440,11 @@ class QueryPipeline:
             try:
                 config_params = {"temperature": temperature}
                 
-                # Apply thinking config only for Gemini 3 models
+                # Enable thinking mode for Gemini 3 models when specified
                 if "gemini-3" in model_name.lower() and thinking_level:
                     config_params["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
 
-                # Wrap the API call with a timeout
+                # Execute API call with timeout protection
                 response = await asyncio.wait_for(
                     self.client.aio.models.generate_content(
                         model=model_name,
@@ -124,7 +454,7 @@ class QueryPipeline:
                     timeout=timeout
                 )
                 
-                # Helper to extract text and avoid warnings about non-text parts (like thought_signatures)
+                # Extract text from response, filtering out non-text parts
                 if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
                     return "".join([part.text for part in response.candidates[0].content.parts if part.text]).strip()
                 return ""
@@ -133,53 +463,50 @@ class QueryPipeline:
                 last_error = f"Timeout after {timeout}s"
                 if attempt < max_attempts - 1:
                     delay = min(base_delay * (exp_base ** attempt), max_delay)
-                    print(f"[RETRY] Timeout for '{model_name}' (attempt {attempt + 1}/{max_attempts}). Retrying in {delay:.1f}s...")
+                    display.warn(f"Timeout ({attempt + 1}/{max_attempts}) ~ retrying in {delay:.1f}s")
                     await asyncio.sleep(delay)
                 else:
-                    print(f"[WARN] API call timed out for model '{model_name}' after {max_attempts} attempts ({timeout}s timeout)")
+                    display.warn(f"Timed out after {max_attempts} attempts")
                     
             except Exception as e:
                 last_error = str(e)
-                # Check if it's a retryable error (rate limit, server error, etc.)
+                # Identify transient errors that warrant retry
                 error_str = str(e).lower()
-                is_retryable = any(x in error_str for x in ['rate', 'limit', '429', '500', '502', '503', '504', 'timeout', 'overloaded'])
+                retryable_indicators = ['rate', 'limit', '429', '500', '502', '503', '504', 'timeout', 'overloaded']
+                is_retryable = any(indicator in error_str for indicator in retryable_indicators)
                 
                 if is_retryable and attempt < max_attempts - 1:
                     delay = min(base_delay * (exp_base ** attempt), max_delay)
-                    print(f"[RETRY] Error for '{model_name}' (attempt {attempt + 1}/{max_attempts}): {e}. Retrying in {delay:.1f}s...")
+                    display.warn(f"Retry ({attempt + 1}/{max_attempts}) ~ {delay:.1f}s")
                     await asyncio.sleep(delay)
                 else:
-                    print(f"[WARN] API call failed for model '{model_name}': {e}")
+                    display.warn(f"API call failed: {str(e)[:60]}")
                     break
         
-        return "" # Return empty string on failure
+        return ""  # Return empty string on failure
 
     async def run_improvement_stage_async(self, query: str, model_name: str, temperature: float, run_thinking: dict = None, code_mode: bool = False) -> List[str]:
         """
-        Creates and runs query improvement calls in parallel.
+        Stage 1: Rewrite the user's query into multiple improved variations.
         
-        If code_mode is True, uses a specialized prompt that requests two focused improvements
-        with special care for stability and overall quality.
+        Generates NUM_PARALLEL_CALLS variations of the input query, each potentially
+        emphasizing different aspects while preserving the original intent.
+        
+        Args:
+            query: The original user query to improve
+            model_name: Gemini model to use for improvements
+            temperature: Sampling temperature (higher = more variation)
+            run_thinking: Dict of thinking levels for Gemini 3 models
+            code_mode: If True, uses code-specific improvement prompt
+        
+        Returns:
+            List of improved query strings (may be fewer than NUM_PARALLEL_CALLS if some fail)
         """
-        print(f"Improving original query ({CONFIG['NUM_PARALLEL_CALLS']} variations)...")
+        display.stage("QUERY EXPANSION", f"{CONFIG['NUM_PARALLEL_CALLS']} variations")
+        display.start_spinner("Generating query variations")
         
-        if code_mode:
-            prompt_template = (
-                "You are improving a code generation request. Your goal is to produce TWO focused improvements "
-                "to the original query that will result in more stable, bug-free, and higher-quality outcome."
-                "Output format: Write the improved query as a single, cohesive request that incorporates "
-                "both focused improvements naturally. Output ONLY the improved query, no explanations.\n\n"
-                "ORIGINAL QUERY: '{query}'"
-            )
-        else:
-            prompt_template = (
-                "Rewrite the following 'ORIGINAL QUERY' to be more specific, clear, and effective for an AI assistant.\n\n"
-                "IMPORTANT: You must preserve the original intent, topic, and any format/output requirements "
-                "(e.g., if the query asks for code, HTML, JSON, a specific format, or 'only the code', "
-                "your improved version MUST still request that same output format).\n\n"
-                "Your output must be ONLY the improved query itself, with no extra text or explanation.\n\n"
-                "ORIGINAL QUERY: '{query}'"
-            )
+        # Select prompt based on mode
+        prompt_template = PROMPTS["IMPROVEMENT_CODE"] if code_mode else PROMPTS["IMPROVEMENT_STANDARD"]
         
         tasks = [
             self._make_llm_call_async(
@@ -190,33 +517,49 @@ class QueryPipeline:
             ) for _ in range(CONFIG['NUM_PARALLEL_CALLS'])
         ]
         
+        # Execute all improvement tasks concurrently
         improved_queries_raw = await asyncio.gather(*tasks)
         
+        # Post-process results: clean up and validate
         improved_queries = []
         for q_raw in improved_queries_raw:
             if not q_raw:
                 continue
             q_stripped = q_raw.strip()
-            # Only strip outer quotes if the ENTIRE response is wrapped in them
+            
+            # Remove wrapper quotes that LLMs sometimes add around the output
             if (q_stripped.startswith('"') and q_stripped.endswith('"')) or \
                (q_stripped.startswith("'") and q_stripped.endswith("'")):
                 q_stripped = q_stripped[1:-1].strip()
             improved_queries.append(q_stripped)
 
-        # Filter out empty results
+        # Remove any empty results from failed calls
         improved_queries = [q for q in improved_queries if q]
         
-        print(f"Generated {len(improved_queries)} unique queries.")
+        display.stop_spinner(f"Generated {len(improved_queries)} query variations")
         if CONFIG.get("DEBUG"):
             for idx, q in enumerate(improved_queries, 1):
-                self._debug(f"[DEBUG] Improved query {idx}: {q[:150]}{'...' if len(q) > 150 else ''}")
+                self._debug(f"    {idx}. {q[:80]}{'...' if len(q) > 80 else ''}")
         return improved_queries
 
     async def run_answer_generation_stage_async(self, queries: List[str], model_name: str, temperature: float, run_thinking: dict = None) -> List[str]:
         """
-        Generates answers for each improved query in parallel.
+        Stage 2: Generate answers for each improved query in parallel.
+        
+        Each query variation gets its own dedicated answer generation call,
+        allowing the pipeline to explore multiple response approaches.
+        
+        Args:
+            queries: List of improved queries to generate answers for
+            model_name: Gemini model to use for generation
+            temperature: Sampling temperature for response generation
+            run_thinking: Dict of thinking levels for Gemini 3 models
+        
+        Returns:
+            List of answer strings (same order as input queries)
         """
-        print(f"Generating answers for {len(queries)} variations...")
+        display.stage("ANSWER GENERATION", f"{len(queries)} candidates")
+        display.start_spinner("Generating answers")
         
         tasks = [
             self._make_llm_call_async(
@@ -232,36 +575,35 @@ class QueryPipeline:
         if CONFIG.get("DEBUG"):
             empty_idxs = [i + 1 for i, ans in enumerate(answers) if not ans or not ans.strip()]
             if empty_idxs:
-                self._debug(f"[DEBUG] Empty answer(s) at index: {empty_idxs}")
-        print(f"Generated {len(answers)} answers.")
+                self._debug(f"    Empty responses at index: {empty_idxs}")
+        display.stop_spinner(f"Generated {len(answers)} candidate answers")
         return answers
 
     async def run_evaluation_stage_async(self, evaluation_queries: List[str], answers: List[str], model_name: str, temperature: float, run_thinking: dict = None) -> List[Tuple[float, str, str]]:
         """
-        Evaluates each answer against its corresponding query.
+        Stage 3: Score each answer on a 0-10 scale.
+        
+        Each answer is evaluated against its corresponding query to determine
+        how well it addresses the question/task.
         
         Args:
-            evaluation_queries: List of queries to evaluate against (one per answer).
-                               In normal mode, this is [original_query] * len(answers).
-                               In creative mode, this is the improved queries.
-            answers: List of answers to evaluate.
+            evaluation_queries: Queries to evaluate against (one per answer)
+                - Standard mode: All are the original user query
+                - Creative mode: Each is the improved query that generated that answer
+            answers: List of answers to evaluate
+            model_name: Gemini model to use for evaluation
+            temperature: Low temperature recommended for consistent scoring
+            run_thinking: Dict of thinking levels for Gemini 3 models
             
         Returns:
-            List of (score, answer, query_used) tuples.
+            List of (score, answer, query_used) tuples, where score is 0.0-10.0
         """
-        print(f"Evaluating {len(answers)} answers...")
-        
-        prompt_template = (
-            "Evaluate how effectively and appropriately the 'Answer' addresses the 'Query'.\n"
-            "Provide ONLY a single score from 0.00 (bad) to 10.00 (perfect).\n\n"
-            "Query: {query}\n"
-            "Answer: {answer}\n\n"
-            "Score:"
-        )
+        display.stage("EVALUATION", f"{len(answers)} candidates")
+        display.start_spinner("Scoring answers")
         
         tasks = [
             self._make_llm_call_async(
-                prompt_template.format(query=query, answer=ans),
+                PROMPTS["EVALUATION"].format(query=query, answer=ans),
                 temperature,
                 model_name,
                 thinking_level=run_thinking["EVALUATION"] if run_thinking else None
@@ -270,56 +612,70 @@ class QueryPipeline:
         
         scores_text = await asyncio.gather(*tasks)
         
+        # Parse numeric scores from LLM responses
         results = []
         parse_failures = 0
         for i, (score_str, answer, query) in enumerate(zip(scores_text, answers, evaluation_queries)):
             try:
                 if CONFIG.get("DEBUG"):
-                    self._debug(f"[DEBUG] Raw score for answer {i+1}: '{score_str}' (answer_len={len(answer)})")
+                    self._debug(f"    Score {i+1}: '{score_str[:30]}' (len={len(answer)})")
+                
+                # Extract first numeric value from response (handles "8.5", "Score: 8.5", etc.)
                 match = re.search(r"(\d+\.?\d*)", score_str)
                 if match:
                     score = float(match.group(1))
                 else:
                     raise ValueError("No number found")
-                score = max(0.0, min(10.0, score)) # Clamp score
+                
+                # Clamp to valid range
+                score = max(0.0, min(10.0, score))
             except (ValueError, TypeError):
-                print(f"[WARN] Could not parse score for answer {i+1}. Defaulting to 0.0. (Received: '{score_str}')")
+                display.warn(f"Score parse failed for answer {i+1}, defaulting to 0.0")
                 parse_failures += 1
                 score = 0.0
             
             results.append((score, answer, query))
 
+        display.stop_spinner(f"Evaluated {len(answers)} candidates")
+        
         if CONFIG.get("DEBUG"):
             if parse_failures:
-                self._debug(f"[DEBUG] Score parse failures: {parse_failures}/{len(answers)}")
+                self._debug(f"    Parse failures: {parse_failures}/{len(answers)}")
             if all(score == 0.0 for score, _, _ in results):
-                self._debug("[DEBUG] All scores are 0.0; tie-breaker will choose among all answers.")
+                self._debug("    All scores 0.0 - tie-breaker will select")
 
         return results
 
     async def _run_tiebreaker_stage_async(self, original_query: str, tied_answers: List[str], model_name: str, temperature: float, run_thinking: dict = None) -> str:
         """
-        Tie-breaker stage using ELO-style matchups.
+        Stage 4 (conditional): Break ties using ELO-style round-robin tournament.
+        
+        When multiple answers share the top score, this stage runs head-to-head
+        comparisons between all tied answers. Each pair is compared once in each
+        direction (A vs B, then B vs A) to reduce order bias.
+        
+        Args:
+            original_query: The user's original query (used for all comparisons)
+            tied_answers: List of answers that share the top score
+            model_name: Gemini model to use for comparisons
+            temperature: Low temperature recommended for consistent judging
+            run_thinking: Dict of thinking levels for Gemini 3 models
+        
+        Returns:
+            The answer with the most tournament wins
         """
         num_tied = len(tied_answers)
-        print(f"TIE: Initiating tie-breaker for {num_tied} answers...")
+        display.stage("TIE-BREAKER TOURNAMENT", f"{num_tied} contenders")
 
         if num_tied < 2:
             return tied_answers[0]
 
-        prompt_template = (
-            "Which answer is a better response to the 'Query'?\n"
-            "Respond with only the single letter: 'A' or 'B'.\n\n"
-            "Original Query: {original_query}\n\n"
-            "Answer A: {answer_a}\n\n"
-            "Answer B: {answer_b}\n\n"
-            "Better Answer (A or B):"
-        )
-
+        # Index answers for tracking
         answers_map = {i: answer for i, answer in enumerate(tied_answers)}
         matchups = []
         tasks = []
 
+        # Create all pairwise matchups (both directions to reduce position bias)
         for i in answers_map:
             for j in answers_map:
                 if i == j:
@@ -327,7 +683,7 @@ class QueryPipeline:
                 
                 matchups.append((i, j))
                 tasks.append(self._make_llm_call_async(
-                    prompt_template.format(
+                    PROMPTS["TIE_BREAKER"].format(
                         original_query=original_query,
                         answer_a=answers_map[i],
                         answer_b=answers_map[j]
@@ -337,8 +693,12 @@ class QueryPipeline:
                     thinking_level=run_thinking["TIE_BREAKER"] if run_thinking else None
                 ))
 
+        display.start_spinner(f"Running {len(matchups)} matchups")
+        
+        # Execute all matchups concurrently
         results = await asyncio.gather(*tasks)
 
+        # Tally wins for each answer
         elo_scores = {i: 0 for i in answers_map.keys()}
         invalid_responses = 0
         for matchup, winner_char in zip(matchups, results):
@@ -346,18 +706,29 @@ class QueryPipeline:
             winner_char_raw = winner_char.strip()
             winner_char_upper = winner_char_raw.upper()
             
-            if 'A' in winner_char_upper:
+            # Find the first occurrence of A or B to handle verbose responses
+            # e.g., "The better response is **A**..." should pick A
+            # e.g., "B is better, although A had merits..." should pick B (first mention)
+            pos_a = winner_char_upper.find('A')
+            pos_b = winner_char_upper.find('B')
+            
+            winner = None
+            if pos_a >= 0 and (pos_b < 0 or pos_a < pos_b):
+                winner = 'A'
                 elo_scores[competitor_a_idx] += 1
-                if CONFIG.get("DEBUG"):
-                    self._debug(f"[DEBUG] Matchup {competitor_a_idx+1} vs {competitor_b_idx+1}: '{winner_char_raw}' -> Answer {competitor_a_idx+1} wins")
-            elif 'B' in winner_char_upper:
+            elif pos_b >= 0:
+                winner = 'B'
                 elo_scores[competitor_b_idx] += 1
+            
+            if winner:
                 if CONFIG.get("DEBUG"):
-                    self._debug(f"[DEBUG] Matchup {competitor_a_idx+1} vs {competitor_b_idx+1}: '{winner_char_raw}' -> Answer {competitor_b_idx+1} wins")
+                    # Truncate verbose responses in debug output
+                    display_raw = winner_char_raw[:40] + "..." if len(winner_char_raw) > 40 else winner_char_raw
+                    self._debug(f"    {competitor_a_idx+1} vs {competitor_b_idx+1} -> {winner}")
             else:
                 invalid_responses += 1
                 if CONFIG.get("DEBUG"):
-                    self._debug(f"[DEBUG] Matchup {competitor_a_idx+1} vs {competitor_b_idx+1}: '{winner_char_raw}' -> INVALID (no winner)")
+                    self._debug(f"    {competitor_a_idx+1} vs {competitor_b_idx+1} -> INVALID")
 
         # Build sorted results
         elo_results = []
@@ -365,81 +736,54 @@ class QueryPipeline:
             elo_results.append((total_score, i))
         elo_results.sort(key=lambda x: x[0], reverse=True)
 
-        # Log tournament standings
-        total_matchups = len(matchups)
-        print(f"TIE: Tournament complete ({total_matchups} matchups)")
-        if invalid_responses > 0:
-            print(f"[WARN] {invalid_responses}/{total_matchups} matchups had invalid responses (no winner)")
+        display.stop_spinner(f"Tournament complete: {len(matchups)} matchups")
         
-        # Show standings (always in normal mode, more detail in debug)
-        print("TIE: Standings:")
-        for rank, (wins, idx) in enumerate(elo_results, 1):
-            marker = " <-- WINNER" if rank == 1 else ""
-            print(f"  #{rank}: Answer {idx+1} with {wins} wins{marker}")
+        if invalid_responses > 0:
+            display.warn(f"{invalid_responses}/{len(matchups)} invalid matchup responses")
         
         # Determine winner (handle ties at top)
         if len(elo_results) > 1 and elo_results[0][0] == elo_results[1][0]:
             top_elo_score = elo_results[0][0]
             elo_winners = [item for item in elo_results if item[0] == top_elo_score]
-            print(f"[WARN] ELO tie at top ({len(elo_winners)} answers with {top_elo_score} wins). Picking randomly.")
+            display.warn(f"Tournament tie ({len(elo_winners)} answers with {top_elo_score} wins) - random selection")
             _, winning_index = random.choice(elo_winners)
         else:
             _, winning_index = elo_results[0]
         
+        # Display tournament bracket
+        standings = [(rank, idx, wins) for rank, (wins, idx) in enumerate(elo_results, 1)]
+        display.tournament_bracket(standings, winning_index)
+        
         winner_answer = answers_map[winning_index]
-        print(f"TIE: Winner is Answer {winning_index+1}.")
         return winner_answer
 
     async def run_overdrive_generation_stage_async(self, initial_query: str, previous_best_answer: str, model_name: str, temperature: float, run_thinking: dict = None, creative_query: str = None) -> List[str]:
         """
-        Critiques and rewrites the best answer during an overdrive cycle.
+        Stage 5 (optional): Iteratively refine the best answer through critique.
+        
+        Generates multiple improved versions of the previous best answer by
+        asking the LLM to critique and substantively improve upon it.
         
         Args:
-            initial_query: The user's original query.
-            previous_best_answer: The best answer from the previous cycle.
-            creative_query: In creative mode, the improved query that produced the best answer.
-                           Used alongside initial_query for context.
-        """
-        print(f"Overdrive: Critiquing and rewriting best answer...")
+            initial_query: The user's original query (for context)
+            previous_best_answer: The best answer from the previous cycle to improve
+            model_name: Gemini model to use for refinement
+            temperature: Sampling temperature for generating variations
+            run_thinking: Dict of thinking levels for Gemini 3 models
+            creative_query: In creative mode, the improved query that produced the answer
+                           (provides additional context for refinement)
         
+        Returns:
+            List of refined answer variations
+        """
+        display.stage("OVERDRIVE REFINEMENT", f"{CONFIG['NUM_PARALLEL_CALLS']} variants")
+        display.start_spinner("Critiquing and rewriting")
+        
+        # Select prompt based on whether we're in creative mode with a different query
         if creative_query and creative_query != initial_query:
-            # Creative mode: include both original intent and the specific improved query
-            prompt_template = """
-Critique and rewrite the 'PREVIOUS ANSWER' to better address both the user's original intent and the specific query it was generated from.
-
-Your new version should be more accurate, complete, and insightful.
-Do not just rephrase the text; substantively improve it by adding, removing, or restructuring information.
-
-Your final output must be ONLY the new, improved text.
-
----
-ORIGINAL USER INTENT:
-{initial_query}
----
-SPECIFIC QUERY (improved version that generated this answer):
-{creative_query}
----
-PREVIOUS ANSWER:
-{previous_best_answer}
----
-"""
+            prompt_template = PROMPTS["OVERDRIVE_CREATIVE"]
         else:
-            prompt_template = """
-Critique and rewrite the 'PREVIOUS ANSWER' to better address the 'ORIGINAL QUERY'.
-
-Your new version should be more accurate, complete, and insightful.
-Do not just rephrase the text; substantively improve it by adding, removing, or restructuring information.
-
-Your final output must be ONLY the new, improved text.
-
----
-ORIGINAL QUERY:
-{initial_query}
----
-PREVIOUS ANSWER:
-{previous_best_answer}
----
-"""
+            prompt_template = PROMPTS["OVERDRIVE_STANDARD"]
         
         tasks = [
             self._make_llm_call_async(
@@ -457,61 +801,84 @@ PREVIOUS ANSWER:
         new_answers = await asyncio.gather(*tasks)
         new_answers = [ans for ans in new_answers if ans]
         
-        print(f"Generated {len(new_answers)} improved candidates.")
+        display.stop_spinner(f"Generated {len(new_answers)} refined candidates")
         return new_answers
 
     async def run(self, initial_query: str, overdrive_cycles: int = 0, comparison_mode: bool = False, creative_mode: bool = False, code_mode: bool = False, output_dir: str = None):
         """
-        Runs the full pipeline, including optional Overdrive loops.
+        Execute the full query pipeline.
         
-        If comparison_mode is True, runs with overdrive_cycles=3 and returns
-        a dict with results from each stage (no_overdrive, overdrive_1, overdrive_2, overdrive_3).
+        Orchestrates all pipeline stages:
+        1. Initial cycle: improve query -> generate answers -> evaluate -> select best
+        2. Overdrive cycles (if enabled): refine best answer -> re-evaluate -> select best
         
-        If creative_mode is True, evaluates answers against the improved query that generated
-        them (rather than the original query). This allows more creative drift but may produce
-        answers that diverge from the user's original intent.
+        Args:
+            initial_query: The user's query to process
+            overdrive_cycles: Number of refinement cycles (0-3)
+            comparison_mode: If True, runs 3 overdrive cycles and returns all results
+            creative_mode: If True, evaluates answers against improved queries
+                          (allows creative drift from original intent)
+            code_mode: If True, uses code-focused improvement prompts
+            output_dir: Directory for saving results incrementally (comparison mode)
         
-        If code_mode is True, the improvement stage uses a specialized prompt that requests
-        two focused improvements with special care for stability and overall code quality.
-        
-        If output_dir is provided (used with comparison_mode), results are saved incrementally
-        to that directory as each stage completes.
-        
-        Uses Gemini 3.0 Flash for all stages.
+        Returns:
+            - comparison_mode=True: Dict mapping level names to {answer, score}
+            - comparison_mode=False: Tuple of (best_answer, best_score)
         """
-        # Force overdrive 3 in comparison mode
+        # -------------------------------------------------------------------------
+        # Configuration Setup
+        # -------------------------------------------------------------------------
+        
+        # Comparison mode always runs full 3 overdrive cycles
         if comparison_mode:
             overdrive_cycles = 3
         
-        # Always use Gemini 3.0 mode
+        # Configure model and temperature settings (currently using Gemini 3.0 Flash)
         run_models = {k: "gemini-3-flash-preview" for k in CONFIG["MODELS"]}
         run_temps = {k: 1.0 for k in CONFIG["TEMPERATURES"]}
         run_temps["ANSWER"] = 1.0 
         run_thinking = CONFIG["THINKING_LEVELS"]
+        
+        # Build mode description for logging
         mode_parts = []
         if creative_mode:
             mode_parts.append("Creative")
         if code_mode:
             mode_parts.append("Code")
         mode_str = " + ".join(mode_parts) if mode_parts else "Standard"
-        print(f"Mode: Gemini 3.0 {mode_str} (Model: gemini-3-flash-preview, Thinking: {run_thinking['ANSWER']})")
+        
+        display.header("KEYHOLE PIPELINE")
+        display.status(f"Mode: {mode_str}")
+        display.status(f"Model: gemini-3-flash-preview")
+        display.status(f"Thinking: {run_thinking['ANSWER']}")
 
+        # Track best results across all cycles
         best_overall_answer = ""
         best_overall_score = -1.0
-        best_overall_query = initial_query  # Track the query that produced the best answer (for creative mode overdrive)
+        best_overall_query = initial_query  # For creative mode: track which query produced the best answer
         
-        # For comparison mode: collect results at each stage
+        # Comparison mode collects results from each stage
         comparison_results = {} if comparison_mode else None
+        
+        # Code mode and comparison mode both save results incrementally
+        save_incrementally = comparison_mode or (code_mode and output_dir is not None)
 
+        # -------------------------------------------------------------------------
+        # Main Pipeline Loop (Initial + Overdrive Cycles)
+        # -------------------------------------------------------------------------
+        
         for i in range(overdrive_cycles + 1):
             is_overdrive = i > 0
             answers = []
-            evaluation_queries = []  # Queries to evaluate against (one per answer)
+            evaluation_queries = []  # Queries to evaluate each answer against
 
+            # -----------------------------------------------------------------
+            # Overdrive Cycles: Refine the previous best answer
+            # -----------------------------------------------------------------
             if is_overdrive:
-                print(f"\n--- Overdrive Cycle {i} / {overdrive_cycles} ---")
+                display.subheader(f"OVERDRIVE CYCLE {i}/{overdrive_cycles}", "~")
                 if not best_overall_answer:
-                    print("[ERROR] No previous answer to improve upon.")
+                    display.error("No previous answer to improve upon")
                     continue
                 
                 answers = await self.run_overdrive_generation_stage_async(
@@ -527,8 +894,11 @@ PREVIOUS ANSWER:
                     evaluation_queries = [best_overall_query] * len(answers)
                 else:
                     evaluation_queries = [initial_query] * len(answers)
+            # -----------------------------------------------------------------
+            # Initial Cycle: Improve query -> Generate answers
+            # -----------------------------------------------------------------
             else:
-                print("\n--- Initial Generation Cycle ---")
+                display.subheader("INITIAL GENERATION CYCLE", "=")
                 improved_queries = await self.run_improvement_stage_async(
                     initial_query,
                     run_models["IMPROVEMENT"],
@@ -537,7 +907,7 @@ PREVIOUS ANSWER:
                     code_mode=code_mode
                 )
                 if not improved_queries:
-                    print("[ERROR] No improved queries were generated.")
+                    display.error("No improved queries were generated")
                     continue
 
                 answers = await self.run_answer_generation_stage_async(
@@ -554,9 +924,12 @@ PREVIOUS ANSWER:
                     evaluation_queries = [initial_query] * len(answers)
 
             if not answers:
-                print("[ERROR] No answers were generated.")
+                display.error("No answers were generated")
                 continue
 
+            # -----------------------------------------------------------------
+            # Evaluation and Selection
+            # -----------------------------------------------------------------
             scored_answers = await self.run_evaluation_stage_async(
                 evaluation_queries, 
                 answers,
@@ -565,14 +938,14 @@ PREVIOUS ANSWER:
                 run_thinking
             )
             if not scored_answers:
-                print("[ERROR] No answers were evaluated.")
+                display.error("No answers were evaluated")
                 continue
 
             scored_answers.sort(key=lambda x: x[0], reverse=True)
 
             if CONFIG.get("DEBUG"):
-                scored_summary = [(idx + 1, score) for idx, (score, _, _) in enumerate(scored_answers)]
-                self._debug(f"[DEBUG] Scored answers (index, score): {scored_summary}")
+                scores_list = [f"{score:.1f}" for score, _, _ in scored_answers]
+                self._debug(f"    Scores: {' | '.join(scores_list)}")
             
             top_score = scored_answers[0][0]
             top_scorers = [(ans, query) for score, ans, query in scored_answers if score == top_score]
@@ -581,8 +954,8 @@ PREVIOUS ANSWER:
             cycle_best_query = initial_query
             cycle_best_score = top_score
 
+            # If multiple answers tied for top score, run tournament to select winner
             if len(top_scorers) > 1:
-                # Tie-breaker always uses original query (per requirements)
                 top_scorer_answers = [ans for ans, _ in top_scorers]
                 cycle_best_answer = await self._run_tiebreaker_stage_async(
                     initial_query, 
@@ -600,47 +973,76 @@ PREVIOUS ANSWER:
                 cycle_best_answer = scored_answers[0][1]
                 cycle_best_query = scored_answers[0][2]
 
-            print(f"Cycle {i+1} complete. Best score: {cycle_best_score:.2f}")
+            display.success(f"Cycle {i+1} complete | Best score: {cycle_best_score:.1f}/10")
 
-            # Save result for comparison mode
+            # Save result for comparison mode or code mode
+            level_name = "no_overdrive" if i == 0 else f"overdrive_{i}"
+            
             if comparison_mode:
-                level_name = "no_overdrive" if i == 0 else f"overdrive_{i}"
                 comparison_results[level_name] = {
                     "answer": cycle_best_answer,
                     "score": cycle_best_score
                 }
-                # Save immediately if output_dir is provided
-                if output_dir:
-                    await save_result_to_file(
-                        self, output_dir, level_name, i,
-                        cycle_best_answer, cycle_best_score,
-                        initial_query, creative_mode, code_mode
-                    )
-                else:
-                    print(f"[COMPARISON] Captured {level_name} result (score: {cycle_best_score:.2f})")
+            
+            # Save immediately if output_dir is provided (comparison mode or code mode)
+            if save_incrementally and output_dir:
+                await save_result_to_file(
+                    self, output_dir, level_name, i,
+                    cycle_best_answer, cycle_best_score,
+                    initial_query, creative_mode, code_mode
+                )
+            elif comparison_mode:
+                display.status(f"Captured {level_name} | score: {cycle_best_score:.1f}", Display.SYM_BULLET)
 
             if cycle_best_score >= best_overall_score:
                 best_overall_score = cycle_best_score
                 best_overall_answer = cycle_best_answer
                 best_overall_query = cycle_best_query
 
-        print(f"\n[DONE] Pipeline complete. Final Score: {best_overall_score:.2f}")
-        print("-" * 30 + "\n")
-        print(best_overall_answer)
+        # Clean up markdown artifacts from final answer
+        cleaned_answer = extract_code_from_markdown(best_overall_answer)
+        
+        display.header("PIPELINE COMPLETE")
+        display.success(f"Final Score: {best_overall_score:.1f}/10")
+        print()
+        display.divider(Display.BOX_H)
+        print(cleaned_answer)
+        display.divider(Display.BOX_H)
         
         if comparison_mode:
             return comparison_results
-        return best_overall_answer, best_overall_score
+        return cleaned_answer, best_overall_score
 
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
 
 async def save_result_to_file(pipeline: 'QueryPipeline', output_dir: str, level_name: str, level_idx: int, 
                               answer: str, score: float, initial_query: str, creative_mode: bool, code_mode: bool):
     """
-    Saves a single result to the output directory with detected file extension.
-    Called incrementally as each stage completes.
+    Save a single pipeline result to disk.
+    
+    Creates two files per result:
+    - {level_name}_meta.txt: Metadata (query, score, settings)
+    - {level_name}.{ext}: The actual answer content (extension auto-detected)
+    
+    Args:
+        pipeline: QueryPipeline instance (for file extension detection)
+        output_dir: Directory to save files in
+        level_name: Result identifier (e.g., "no_overdrive", "overdrive_1")
+        level_idx: Numeric overdrive level (0 = initial)
+        answer: The answer content to save
+        score: The evaluation score
+        initial_query: The original user query
+        creative_mode: Whether creative mode was enabled
+        code_mode: Whether code mode was enabled
     """
-    # Detect file extension
-    ext = await detect_file_extension(pipeline, answer) if answer else ".txt"
+    # Extract actual content from markdown wrappers if present
+    cleaned_answer = extract_code_from_markdown(answer) if answer else ""
+    
+    # Detect file extension based on cleaned content
+    ext = await detect_file_extension(pipeline, cleaned_answer) if cleaned_answer else ".txt"
     
     # Save metadata file
     meta_file = os.path.join(output_dir, f"{level_name}_meta.txt")
@@ -653,53 +1055,58 @@ async def save_result_to_file(pipeline: 'QueryPipeline', output_dir: str, level_
         f.write(f"Code Mode: {code_mode}\n")
         f.write(f"Content Type: {ext}\n")
     
-    # Save content file with detected extension
+    # Save content file with detected extension (using cleaned content)
     content_file = os.path.join(output_dir, f"{level_name}{ext}")
     with open(content_file, 'w', encoding='utf-8') as f:
-        f.write(answer if answer else "[No answer generated]")
+        f.write(cleaned_answer if cleaned_answer else "[No answer generated]")
     
-    print(f"[SAVED] {level_name}{ext} (score: {score:.2f})")
+    display.status(f"Saved: {level_name}{ext} (score: {score:.1f})", Display.SYM_CHECK)
 
 
 def sanitize_folder_name(name: str) -> str:
     """
-    Sanitizes a folder name by removing invalid characters and ensuring it's valid.
+    Sanitize a string for use as a folder name.
+    
+    Removes/replaces characters that are invalid in Windows/Unix paths,
+    converts spaces to underscores, and limits length.
+    
+    Args:
+        name: The raw folder name to sanitize
+    
+    Returns:
+        A safe, valid folder name (max 50 characters)
     """
-    # Remove or replace invalid characters for folder names
+    # Remove characters invalid in Windows paths: < > : " / \ | ? *
     sanitized = re.sub(r'[<>:"/\\|?*]', '', name)
-    # Replace spaces with underscores
     sanitized = sanitized.replace(' ', '_')
-    # Remove leading/trailing whitespace and dots
     sanitized = sanitized.strip().strip('.')
-    # Ensure we have a valid folder name
+    
+    # Fallback for empty result
     if not sanitized:
         sanitized = "output"
-    # Limit length to 50 characters
+    
     return sanitized[:50]
 
 
 async def generate_folder_name(pipeline: 'QueryPipeline', prompt: str) -> str:
     """
-    Uses Gemini 3.0 Flash to generate a concise, descriptive folder name for the prompt.
-    """
-    print("[FOLDER] Generating folder name...")
+    Generate a descriptive folder name for storing results using LLM.
     
-    folder_prompt = f"""Generate a short, descriptive folder name for storing the results of this query.
-
-Requirements:
-- Maximum 3-5 words, separated by underscores
-- Lowercase only
-- No special characters except underscores
-- Should capture the essence of what's being requested
-- Output ONLY the folder name, nothing else
-
-Query: {prompt}
-
-Folder name:"""
+    Uses Gemini to analyze the query and create a short, meaningful name
+    that captures the essence of the task.
+    
+    Args:
+        pipeline: QueryPipeline instance for making LLM calls
+        prompt: The user's query to generate a name for
+    
+    Returns:
+        A sanitized folder name (3-5 words, lowercase, underscores)
+    """
+    display.status("Generating folder name", Display.SYM_ARROW)
     
     try:
         result = await pipeline._make_llm_call_async(
-            folder_prompt,
+            PROMPTS["FOLDER_NAME"].format(prompt=prompt),
             temperature=0.3,
             model_name="gemini-3-flash-preview",
             thinking_level=None  # No thinking needed for simple task
@@ -709,48 +1116,43 @@ Folder name:"""
             # Clean up the result
             folder_name = result.strip().lower()
             folder_name = sanitize_folder_name(folder_name)
-            print(f"[FOLDER] Generated name: {folder_name}")
+            display.success(f"Output folder: {folder_name}")
             return folder_name
     except Exception as e:
-        print(f"[WARN] Failed to generate folder name: {e}")
+        display.warn(f"Folder name generation failed: {e}")
     
     # Fallback to first three words
     cleaned = re.sub(r'[^\w\s]', '', prompt)
     words = cleaned.split()[:3]
     fallback = '_'.join(words).lower() if words else "output"
-    print(f"[FOLDER] Using fallback name: {fallback}")
+    display.status(f"Using fallback name: {fallback}")
     return sanitize_folder_name(fallback)
 
 
 async def detect_file_extension(pipeline: 'QueryPipeline', content: str) -> str:
     """
-    Uses Gemini 3.0 Flash to analyze content and determine if it's primarily code,
-    returning the appropriate file extension.
+    Auto-detect the appropriate file extension for content using LLM analysis.
+    
+    Analyzes a sample of the content to determine if it's primarily code
+    (returning the language-specific extension) or text (returning .txt).
+    
+    Args:
+        pipeline: QueryPipeline instance for making LLM calls
+        content: The content to analyze
+    
+    Returns:
+        File extension including dot (e.g., ".py", ".js", ".txt")
     """
+    # Short/empty content defaults to plain text
     if not content or len(content.strip()) < 10:
         return ".txt"
     
-    # Take a sample of the content (first 2000 chars should be enough to detect)
+    # Sample first 2000 chars (sufficient for language detection)
     sample = content[:2000] if len(content) > 2000 else content
-    
-    detect_prompt = f"""Analyze this content and determine the most appropriate file extension.
-
-If the content is primarily code, return the code's file extension (e.g., .py, .js, .html, .css, .java, .cpp, .ts, .go, .rs, .rb, .php, .swift, .kt, .sql, .sh, .json, .xml, .yaml, .md).
-
-If it's primarily plain text, prose, or a mix without a dominant code type, return .txt
-
-Output ONLY the file extension (including the dot), nothing else.
-
-Content:
-```
-{sample}
-```
-
-File extension:"""
     
     try:
         result = await pipeline._make_llm_call_async(
-            detect_prompt,
+            PROMPTS["FILE_EXTENSION"].format(sample=sample),
             temperature=0.1,
             model_name="gemini-3-flash-preview",
             thinking_level=None
@@ -766,16 +1168,80 @@ File extension:"""
             if re.match(r'^\.[a-z0-9]{1,10}$', ext):
                 return ext
     except Exception as e:
-        print(f"[WARN] Failed to detect file extension: {e}")
+        display.warn(f"File extension detection failed: {e}")
     
     return ".txt"
 
 
+async def run_code_mode(pipeline: 'QueryPipeline', initial_query: str, overdrive_cycles: int = 0, creative_mode: bool = False):
+    """
+    Run pipeline in code mode with automatic file saving at each stage.
+    
+    Creates a dedicated output folder and saves results incrementally,
+    allowing inspection of outputs at each overdrive level.
+    
+    Args:
+        pipeline: Initialized QueryPipeline instance
+        initial_query: The user's query to process
+        overdrive_cycles: Number of overdrive refinement cycles (0-3)
+        creative_mode: If True, enables creative evaluation mode
+    """
+    # Generate folder name using LLM
+    folder_name = await generate_folder_name(pipeline, initial_query)
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    output_dir = os.path.join(script_dir, folder_name)
+    
+    os.makedirs(output_dir, exist_ok=True)
+    
+    mode_parts = ["Code"]
+    if creative_mode:
+        mode_parts.append("Creative")
+    mode_str = " + ".join(mode_parts)
+    
+    display.header(f"CODE MODE: {mode_str}")
+    display.status(f"Output: {output_dir}")
+    display.status(f"Overdrive cycles: {overdrive_cycles}")
+    display.status("Saving results at each stage")
+    
+    # Run pipeline with output_dir so results are saved as we go
+    result, final_score = await pipeline.run(
+        initial_query,
+        overdrive_cycles=overdrive_cycles,
+        comparison_mode=False,
+        creative_mode=creative_mode,
+        code_mode=True,
+        output_dir=output_dir
+    )
+    
+    # Save final summary
+    summary_file = os.path.join(output_dir, "code_summary.txt")
+    with open(summary_file, 'w', encoding='utf-8') as f:
+        f.write(f"Code Generation Summary\n")
+        f.write(f"{'='*50}\n")
+        f.write(f"Query: {initial_query}\n")
+        f.write(f"Model: Gemini 3.0 Flash\n")
+        f.write(f"Creative Mode: {creative_mode}\n")
+        f.write(f"Overdrive Cycles: {overdrive_cycles}\n")
+        f.write(f"Final Score: {final_score:.2f}\n")
+    
+    display.success(f"All results saved to: {output_dir}")
+
+
 async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, creative_mode: bool = False, code_mode: bool = False):
     """
-    Runs a single overdrive 3 pipeline and captures results at each stage
-    (no_overdrive, overdrive_1, overdrive_2, overdrive_3), saving each to a file.
-    Files are saved incrementally as each stage completes to prevent data loss on timeout.
+    Run pipeline in comparison mode, capturing and saving results at each overdrive level.
+    
+    Executes the full pipeline with 3 overdrive cycles, saving results incrementally
+    to prevent data loss on timeouts. Creates a dedicated output folder with:
+    - Individual result files for each level (no_overdrive, overdrive_1, 2, 3)
+    - Metadata files with scores and settings
+    - A summary file comparing all results
+    
+    Args:
+        pipeline: Initialized QueryPipeline instance
+        initial_query: The user's query to process
+        creative_mode: If True, enables creative evaluation mode
+        code_mode: If True, enables code-focused prompts
     """
     # Generate folder name using LLM FIRST, before running the pipeline
     folder_name = await generate_folder_name(pipeline, initial_query)
@@ -789,8 +1255,10 @@ async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, cre
     if code_mode:
         mode_parts.append("Code")
     mode_str = " + ".join(mode_parts) if mode_parts else "Standard"
-    print(f"\n[COMPARISON MODE - {mode_str}] Output folder: {output_dir}")
-    print(f"[COMPARISON MODE] Running pipeline, saving results incrementally...")
+    
+    display.header(f"COMPARISON MODE: {mode_str}")
+    display.status(f"Output: {output_dir}")
+    display.status("Saving results incrementally")
     
     # Run pipeline with output_dir so results are saved as we go
     results = await pipeline.run(
@@ -802,7 +1270,7 @@ async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, cre
     )
     
     if not results:
-        print("[ERROR] No results captured from comparison run.")
+        display.error("No results captured from comparison run")
         return
     
     # Build level order
@@ -829,62 +1297,103 @@ async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, cre
             best_level = max(results.items(), key=lambda x: x[1]['score'])
             f.write(f"\nBest Result: {best_level[0]} (Score: {best_level[1]['score']:.2f})\n")
     
-    print(f"\n{'='*50}")
-    print("[COMPARISON MODE] Complete!")
-    print(f"Results saved to: {output_dir}")
-    print(f"{'='*50}")
+    display.header("COMPARISON COMPLETE")
+    display.success(f"Results saved to: {output_dir}")
     
-    # Print summary
-    print("\nScore Summary:")
+    # Print summary with visual score bars
+    print()
+    display.subheader("SCORE SUMMARY")
     for level_name in level_order:
         if level_name in results:
-            print(f"  {level_name}: {results[level_name]['score']:.2f}")
+            score = results[level_name]['score']
+            bar_len = int(score * 2)  # Scale 0-10 to 0-20
+            bar = Display.SYM_PROGRESS * bar_len + "." * (20 - bar_len)
+            print(f"  {level_name:<15} [{bar}] {score:.1f}")
     
     if results:
         best_level = max(results.items(), key=lambda x: x[1]['score'])
-        print(f"\nBest Result: {best_level[0]} (Score: {best_level[1]['score']:.2f})")
+        print()
+        display.success(f"Best: {best_level[0]} (Score: {best_level[1]['score']:.1f}/10)")
 
+
+# =============================================================================
+# ENTRY POINT
+# =============================================================================
 
 async def main():
-    """Main function to run the pipeline."""
+    """
+    Interactive CLI entry point for the Keyhole pipeline.
+    
+    Prompts user for:
+    - Query text
+    - Overdrive level (0-3) or comparison mode ('c')
+    - Creative mode toggle (y/n)
+    - Code mode toggle (y/n)
+    """
     try:
+        # ASCII art header
+        print()
+        print("  " + Display.BOX_H * 40)
+        print("       K E Y H O L E   P I P E L I N E")
+        print("       Multi-stage LLM Query Processor")
+        print("  " + Display.BOX_H * 40)
+        print()
+        
         pipeline = QueryPipeline()
         
-        initial_query = input("Please enter your query: ")
+        # Get query from user
+        print(f"\n{Display.SYM_ARROW} Enter your query:")
+        initial_query = input("  > ")
 
+        # Get overdrive configuration
+        print(f"\n{Display.SYM_ARROW} Overdrive cycles (0=none, 1-3=cycles, c=compare):")
         while True:
             try:
-                overdrive_str = input("Enable Overdrive Mode? (0 for none, 1-3 for cycles, 'c' for comparison): ").lower().strip()
+                overdrive_str = input("  > ").lower().strip()
                 if overdrive_str == 'c':
                     overdrive_cycles = 'compare'
+                    display.status("Comparison mode selected")
                     break
                 overdrive_cycles = int(overdrive_str)
                 if 0 <= overdrive_cycles <= 3:
+                    display.status(f"Overdrive: {overdrive_cycles} cycle(s)")
                     break
                 else:
-                    print("Please enter a number between 0 and 3, or 'c' for comparison mode.")
+                    display.warn("Enter 0-3 or 'c'")
             except ValueError:
-                print("Invalid input. Please enter a number (0-3) or 'c' for comparison mode.")
+                display.warn("Invalid input")
 
-        # Ask about creative mode
-        creative_input = input("Enable Creative Mode? (y/n, default: n): ").lower().strip()
+        # Creative mode: evaluate against improved queries (allows more drift)
+        print(f"\n{Display.SYM_ARROW} Creative mode? (y/n, default: n):")
+        creative_input = input("  > ").lower().strip()
         creative_mode = creative_input in ('y', 'yes')
         if creative_mode:
-            print("[INFO] Creative Mode enabled: answers will be evaluated against improved queries.")
+            display.status("Creative mode: ON (drift allowed)")
 
-        # Ask about code mode
-        code_input = input("Enable Code Mode? (y/n, default: n): ").lower().strip()
+        # Code mode: specialized prompts for code generation tasks
+        print(f"\n{Display.SYM_ARROW} Code mode? (y/n, default: n):")
+        code_input = input("  > ").lower().strip()
         code_mode = code_input in ('y', 'yes')
         if code_mode:
-            print("[INFO] Code Mode enabled")
+            display.status("Code mode: ON")
 
+        print()
+        display.divider("=")
+        
+        # Execute the appropriate pipeline mode
         if overdrive_cycles == 'compare':
             await run_comparison_mode(pipeline, initial_query, creative_mode=creative_mode, code_mode=code_mode)
+        elif code_mode:
+            # Code mode always saves files at each stage
+            await run_code_mode(pipeline, initial_query, overdrive_cycles=overdrive_cycles, creative_mode=creative_mode)
         else:
             await pipeline.run(initial_query, overdrive_cycles, creative_mode=creative_mode, code_mode=code_mode)
 
+    except KeyboardInterrupt:
+        print()
+        display.warn("Pipeline interrupted")
     except Exception as e:
-        print(f"An unexpected error occurred: {e}")
+        display.error(f"Unexpected error: {e}")
 
 if __name__ == "__main__":
     asyncio.run(main())
