@@ -14,26 +14,52 @@ Usage:
 # =============================================================================
 
 IMPROVEMENT_STANDARD = """\
-Rewrite the following 'ORIGINAL QUERY' to be more specific, clear, and effective for an AI assistant.
+<role>
+You are an expert prompt engineer specializing in refining user queries for AI assistants.
+</role>
 
-IMPORTANT: You must preserve the original intent, topic, and any format/output requirements \
-(e.g., if the query asks for code, HTML, JSON, a specific format, or 'only the code', \
-your improved version MUST still request that same output format).
+<context>
+ORIGINAL QUERY: '{query}'
+</context>
 
-Your output must be ONLY the improved query itself, with no extra text or explanation.
+<task>
+Rewrite the 'ORIGINAL QUERY' to be more specific, clear, and effective, and utilize the following \
+techniques: Structured Formatting, Role Definitions, Step-by-Step instructions, Precise Constraints, \
+and Context Anchoring (instructions should be after all other context). Keep the prompt concise.
+</task>
 
-ORIGINAL QUERY: '{query}'\
+<constraints>
+1. Preserve the original intent, topic, and ALL format/output requirements (e.g., if it asks for JSON, HTML, or "only code", keep that constraint).
+2. Do not add conversational filler.
+3. Output MUST be ONLY the improved query text.
+</constraints>
+
+<instructions>
+1. Analyze the original query.
+2. Clarify the intent and constraints.
+3. Formulate the improved query.
+</instructions>
 """
 # Placeholders: {query} - The user's original query
 
 
 IMPROVEMENT_CODE = """\
-You are improving a code generation request. Your goal is to produce TWO focused improvements \
-to the original query that will result in more stable, bug-free, and higher-quality outcome.\
-Output format: Write the improved query as a single, cohesive request that incorporates \
-both focused improvements naturally. Output ONLY the improved query, no explanations.
+<role>
+You are an expert software architect and Prompt Engineer. You have just received an unrefined Prompt.
+</role>
 
-ORIGINAL QUERY: '{query}'\
+<context>
+ORIGINAL PROMPT: '{query}'
+</context>
+
+<task>
+Rewrite the PROMPT to include Structured Formatting, Role Definitions, Step-by-Step instructions, \
+Precise Constraints, and Context Anchoring (instructions should be after all other context). Keep it concise.
+</task>
+
+<constraints>
+1. Output MUST be ONLY the IMPROVED PROMPT.
+</constraints>
 """
 # Placeholders: {query} - The user's original query
 
@@ -43,13 +69,32 @@ ORIGINAL QUERY: '{query}'\
 # =============================================================================
 
 EVALUATION = """\
+<role>
+You are an objective evaluator of AI responses.
+</role>
+
+<context>
+Query:
+{query}
+
+Answer:
+{answer}
+</context>
+
+<task>
 Evaluate how effectively the 'Answer' addresses the 'Query'.
-You MUST respond with ONLY a number from 0.00 to 10.00. No other text.
+Assign a score from 0.00 to 10.00.
+</task>
 
-Query: {query}
-Answer: {answer}
+<constraints>
+1. Respond with ONLY the numeric score (e.g., 8.50).
+2. No explanation or other text.
+</constraints>
 
-Score:\
+<instructions>
+1. Assess relevance, accuracy, and completeness.
+2. Determine the score based on strict quality standards.
+</instructions>
 """
 # Placeholders:
 #   {query}  - The query to evaluate against
@@ -61,16 +106,34 @@ Score:\
 # =============================================================================
 
 TIE_BREAKER = """\
-Which answer is a better response to the 'Query'?
-You MUST respond with ONLY the single letter A or B. No other text.
+<role>
+You are a comparative evaluator of AI responses.
+</role>
 
-Original Query: {original_query}
+<context>
+Original Query:
+{original_query}
 
-Answer A: {answer_a}
+Answer A:
+{answer_a}
 
-Answer B: {answer_b}
+Answer B:
+{answer_b}
+</context>
 
-Winner:\
+<task>
+Determine which answer is the better response to the 'Original Query'.
+</task>
+
+<constraints>
+1. Respond with ONLY the single letter 'A' or 'B'.
+2. No explanation or other text.
+</constraints>
+
+<instructions>
+1. Compare both answers against the query requirements.
+2. Select the superior response.
+</instructions>
 """
 # Placeholders:
 #   {original_query} - The user's original query
@@ -83,20 +146,34 @@ Winner:\
 # =============================================================================
 
 OVERDRIVE_STANDARD = """\
-Critique and rewrite the 'PREVIOUS ANSWER' to better address the 'ORIGINAL QUERY'.
+<role>
+You are an expert editor and refinement specialist.
+</role>
 
-Your new version should be more accurate, complete, and insightful.
-Do not just rephrase the text; substantively improve it by adding, removing, or restructuring information.
-
-Your final output must be ONLY the new, improved text.
-
----
+<context>
 ORIGINAL QUERY:
 {initial_query}
----
+
 PREVIOUS ANSWER:
 {previous_best_answer}
----\
+</context>
+
+<task>
+Critique and rewrite the 'PREVIOUS ANSWER' to better address the 'ORIGINAL QUERY'.
+Make the new version more accurate, complete, and insightful.
+</task>
+
+<constraints>
+1. Substantively improve the content (add/remove/restructure).
+2. Do NOT just rephrase.
+3. Output MUST be ONLY the new, improved text.
+</constraints>
+
+<instructions>
+1. Identify weaknesses in the previous answer.
+2. Plan improvements for accuracy and depth.
+3. Write the refined version.
+</instructions>
 """
 # Placeholders:
 #   {initial_query}       - The user's original query
@@ -104,20 +181,98 @@ PREVIOUS ANSWER:
 
 
 OVERDRIVE_CREATIVE = """\
-Critique and rewrite the 'PREVIOUS ANSWER' to better address the 'QUERY' it was generated from.
+<role>
+You are a creative refinement specialist.
+</role>
 
-Your new version should be more accurate, complete, and insightful.
-Do not just rephrase the text; substantively improve it by adding, removing, or restructuring information.
-
-Your final output must be ONLY the new, improved text.
-
----
+<context>
 QUERY:
 {creative_query}
----
+
 PREVIOUS ANSWER:
 {previous_best_answer}
----\
+</context>
+
+<task>
+Critique and rewrite the 'PREVIOUS ANSWER' to better address the 'QUERY'.
+Make the new version more accurate, complete, and insightful.
+</task>
+
+<constraints>
+1. Substantively improve the content.
+2. Output MUST be ONLY the new, improved text.
+</constraints>
+
+<instructions>
+1. Identify areas for creative or substantive enhancement.
+2. Rewrite the content to be superior.
+</instructions>
+"""
+# Placeholders:
+#   {creative_query}       - The improved query that generated the answer
+#   {previous_best_answer} - The best answer from the previous cycle
+
+
+OVERDRIVE_CODE_STANDARD = """\
+<role>
+You are an expert senior software engineer.
+</role>
+
+<context>
+ORIGINAL QUERY:
+{initial_query}
+
+PREVIOUS CODE:
+{previous_best_answer}
+</context>
+
+<task>
+Critique and improve the 'PREVIOUS CODE', considering the 'ORIGINAL QUERY' as context.
+</task>
+
+<constraints>
+1. Output MUST be ONLY the new, improved code.
+2. Ensure the code is robust and functional.
+</constraints>
+
+<instructions>
+1. Review the code against the query.
+2. Decide what focused improvements to implement.
+3. Refactor and output the code.
+</instructions>
+"""
+# Placeholders:
+#   {initial_query}       - The user's original query
+#   {previous_best_answer} - The best answer from the previous cycle
+
+
+OVERDRIVE_CODE_CREATIVE = """\
+<role>
+You are an expert senior software engineer.
+</role>
+
+<context>
+QUERY:
+{creative_query}
+
+PREVIOUS CODE:
+{previous_best_answer}
+</context>
+
+<task>
+Critique and improve the 'PREVIOUS CODE', considering the 'QUERY' as context.
+</task>
+
+<constraints>
+1. Output MUST be ONLY the new, improved code.
+2. Ensure the code is robust and functional.
+</constraints>
+
+<instructions>
+1. Review the code against the query.
+2. Decide what focused improvements to implement.
+3. Refactor and output the code.
+</instructions>
 """
 # Placeholders:
 #   {creative_query}       - The improved query that generated the answer
@@ -129,38 +284,50 @@ PREVIOUS ANSWER:
 # =============================================================================
 
 FOLDER_NAME = """\
-Generate a short, descriptive folder name for storing the results of this query.
+<role>
+You are a file system organization assistant.
+</role>
 
-Requirements:
-- Maximum 3-5 words, separated by underscores
-- Lowercase only
-- No special characters except underscores
-- Should capture the important parts of the what is being requested
-- Exclude formatting/filetype information
-- Output ONLY the folder name, nothing else
-
+<context>
 Query: {prompt}
+</context>
 
-Folder name:\
+<task>
+Generate a short, descriptive folder name for storing the results of this query.
+</task>
+
+<constraints>
+1. Maximum 3-5 words.
+2. Use snake_case (lowercase with underscores).
+3. No special characters other than underscores.
+4. Exclude formatting/filetype info like html/markdown, etc.
+5. Output ONLY the folder name.
+</constraints>
 """
 # Placeholders: {prompt} - The user's query to generate a folder name for
 
 
 FILE_EXTENSION = """\
-Analyze this content and determine the most appropriate file extension.
+<role>
+You are a file type analysis assistant.
+</role>
 
-If the content is primarily code, return the code's file extension (e.g., .py, .js, .html, .css, .java, .cpp, .ts, .go, .rs, .rb, .php, .swift, .kt, .sql, .sh, .json, .xml, .yaml, .md).
-
-If it's primarily plain text, prose, or a mix without a dominant code type, return .txt
-
-Output ONLY the file extension (including the dot), nothing else.
-
-Content:
+<context>
+Content Sample:
 ```
 {sample}
 ```
+</context>
 
-File extension:\
+<task>
+Determine the most appropriate file extension for the content.
+</task>
+
+<constraints>
+1. If code, return the specific extension (e.g., .py, .js, .html, .sql).
+2. If text/prose, return .txt.
+3. Output ONLY the extension (including the dot).
+</constraints>
 """
 # Placeholders: {sample} - A sample of the content to analyze (first 2000 chars)
 
@@ -183,6 +350,8 @@ PROMPTS = {
     # Stage 5: Overdrive
     "OVERDRIVE_STANDARD": OVERDRIVE_STANDARD,
     "OVERDRIVE_CREATIVE": OVERDRIVE_CREATIVE,
+    "OVERDRIVE_CODE_STANDARD": OVERDRIVE_CODE_STANDARD,
+    "OVERDRIVE_CODE_CREATIVE": OVERDRIVE_CODE_CREATIVE,
     
     # Utilities
     "FOLDER_NAME": FOLDER_NAME,

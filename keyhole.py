@@ -211,9 +211,10 @@ class Display:
         Display tournament results as a bracket-style visualization.
         standings: List of (rank, answer_idx, wins)
         """
-        print(f"\n  {Display.BOX_TL}{Display.BOX_H * 28}{Display.BOX_TR}")
-        print(f"  {Display.BOX_V}  Tournament Standings      {Display.BOX_V}")
-        print(f"  {Display.BOX_L}{Display.BOX_H * 28}{Display.BOX_R}")
+        box_width = 43
+        print(f"\n  {Display.BOX_TL}{Display.BOX_H * box_width}{Display.BOX_TR}")
+        print(f"  {Display.BOX_V}{'Tournament Standings':^{box_width}}{Display.BOX_V}")
+        print(f"  {Display.BOX_L}{Display.BOX_H * box_width}{Display.BOX_R}")
         
         for rank, idx, wins in standings:
             marker = " << WINNER" if idx == winner_idx else ""
@@ -221,7 +222,7 @@ class Display:
             bar = Display.SYM_PROGRESS * bar_len + "." * (12 - bar_len)
             print(f"  {Display.BOX_V}  #{rank} Answer {idx+1:2d} [{bar}] {wins:2d}w{marker:<10}{Display.BOX_V}")
         
-        print(f"  {Display.BOX_BL}{Display.BOX_H * 28}{Display.BOX_BR}")
+        print(f"  {Display.BOX_BL}{Display.BOX_H * box_width}{Display.BOX_BR}")
 
 
 # Global display instance
@@ -238,20 +239,20 @@ CONFIG = {
     # Enable verbose debug output
     "DEBUG": True,
 
-    # Model Configuration Per Stage (fallback defaults, overridden at runtime)
+    # Model Configuration Per Stage
     "MODELS": {
-        "IMPROVEMENT": "gemini-2.5-pro",      # Query rewriting and overdrive refinement
-        "ANSWER_GENERATION": "gemini-2.5-flash",  # Main answer generation
-        "EVALUATION": "gemini-2.5-pro",       # Answer scoring (analytical)
-        "TIE_BREAKER": "gemini-2.5-pro",      # Head-to-head comparison
+        "IMPROVEMENT": "gemini-3-flash-preview",      # Query rewriting and overdrive refinement
+        "ANSWER_GENERATION": "gemini-3-flash-preview",  # Main answer generation
+        "EVALUATION": "gemini-3-flash-preview",       # Answer scoring (analytical)
+        "TIE_BREAKER": "gemini-3-flash-preview",      # Head-to-head comparison
     },
 
     # Temperature settings per stage (higher = more creative, lower = more deterministic)
     "TEMPERATURES": {
-        "IMPROVEMENT": 1.1,   # Higher for creative query variations
+        "IMPROVEMENT": 1,   # Higher for creative query variations
         "ANSWER": 1,          # Balanced for content generation
-        "EVALUATION": 0.1,    # Low for consistent scoring
-        "TIE_BREAKER": 0.1,   # Low for deterministic comparisons
+        "EVALUATION": 1,    # Low for consistent scoring
+        "TIE_BREAKER": 1,   # Low for deterministic comparisons
     },
 
     # Thinking level for Gemini 3 models (LOW, MEDIUM, HIGH)
@@ -265,7 +266,8 @@ CONFIG = {
     # API call timeout settings (in seconds)
     "TIMEOUTS": {
         "DEFAULT": 300,     # 5 minutes for standard models
-        "PRO_MODEL": 300,   # 5 minutes for Pro models
+        "PRO_MODEL": 600,   # 10 minutes for Pro models
+        "UTILITY": 20,      # Quick timeout for non-essential LLM calls
     },
     
     # Retry configuration with exponential backoff
@@ -485,7 +487,7 @@ class QueryPipeline:
         
         return ""  # Return empty string on failure
 
-    async def run_improvement_stage_async(self, query: str, model_name: str, temperature: float, run_thinking: dict = None, code_mode: bool = False) -> List[str]:
+    async def run_improvement_stage_async(self, query: str, model_name: str, temperature: float, run_thinking: dict = None) -> List[str]:
         """
         Stage 1: Rewrite the user's query into multiple improved variations.
         
@@ -497,7 +499,6 @@ class QueryPipeline:
             model_name: Gemini model to use for improvements
             temperature: Sampling temperature (higher = more variation)
             run_thinking: Dict of thinking levels for Gemini 3 models
-            code_mode: If True, uses code-specific improvement prompt
         
         Returns:
             List of improved query strings (may be fewer than NUM_PARALLEL_CALLS if some fail)
@@ -505,8 +506,8 @@ class QueryPipeline:
         display.stage("QUERY EXPANSION", f"{CONFIG['NUM_PARALLEL_CALLS']} variations")
         display.start_spinner("Generating query variations")
         
-        # Select prompt based on mode
-        prompt_template = PROMPTS["IMPROVEMENT_CODE"] if code_mode else PROMPTS["IMPROVEMENT_STANDARD"]
+        # Select prompt
+        prompt_template = PROMPTS["IMPROVEMENT_STANDARD"]
         
         tasks = [
             self._make_llm_call_async(
@@ -757,7 +758,7 @@ class QueryPipeline:
         winner_answer = answers_map[winning_index]
         return winner_answer
 
-    async def run_overdrive_generation_stage_async(self, initial_query: str, previous_best_answer: str, model_name: str, temperature: float, run_thinking: dict = None, creative_query: str = None) -> List[str]:
+    async def run_overdrive_generation_stage_async(self, initial_query: str, previous_best_answer: str, model_name: str, temperature: float, run_thinking: dict = None, creative_query: str = None, code_mode: bool = False) -> List[str]:
         """
         Stage 5 (optional): Iteratively refine the best answer through critique.
         
@@ -772,6 +773,7 @@ class QueryPipeline:
             run_thinking: Dict of thinking levels for Gemini 3 models
             creative_query: In creative mode, the improved query that produced the answer
                            (provides additional context for refinement)
+            code_mode: If True, adds a maintenance change and a new feature per iteration
         
         Returns:
             List of refined answer variations
@@ -779,11 +781,17 @@ class QueryPipeline:
         display.stage("OVERDRIVE REFINEMENT", f"{CONFIG['NUM_PARALLEL_CALLS']} variants")
         display.start_spinner("Critiquing and rewriting")
         
-        # Select prompt based on whether we're in creative mode with a different query
-        if creative_query and creative_query != initial_query:
-            prompt_template = PROMPTS["OVERDRIVE_CREATIVE"]
+        # Select prompt based on creative/code mode
+        if code_mode:
+            if creative_query and creative_query != initial_query:
+                prompt_template = PROMPTS["OVERDRIVE_CODE_CREATIVE"]
+            else:
+                prompt_template = PROMPTS["OVERDRIVE_CODE_STANDARD"]
         else:
-            prompt_template = PROMPTS["OVERDRIVE_STANDARD"]
+            if creative_query and creative_query != initial_query:
+                prompt_template = PROMPTS["OVERDRIVE_CREATIVE"]
+            else:
+                prompt_template = PROMPTS["OVERDRIVE_STANDARD"]
         
         tasks = [
             self._make_llm_call_async(
@@ -818,7 +826,7 @@ class QueryPipeline:
             comparison_mode: If True, runs 3 overdrive cycles and returns all results
             creative_mode: If True, evaluates answers against improved queries
                           (allows creative drift from original intent)
-            code_mode: If True, uses code-focused improvement prompts
+            code_mode: If True, uses code-focused overdrive prompts
             output_dir: Directory for saving results incrementally (comparison mode)
         
         Returns:
@@ -833,10 +841,9 @@ class QueryPipeline:
         if comparison_mode:
             overdrive_cycles = 3
         
-        # Configure model and temperature settings (currently using Gemini 3.0 Flash)
-        run_models = {k: "gemini-3-flash-preview" for k in CONFIG["MODELS"]}
-        run_temps = {k: 1.0 for k in CONFIG["TEMPERATURES"]}
-        run_temps["ANSWER"] = 1.0 
+        # Use configuration settings
+        run_models = CONFIG["MODELS"]
+        run_temps = CONFIG["TEMPERATURES"]
         run_thinking = CONFIG["THINKING_LEVELS"]
         
         # Build mode description for logging
@@ -849,7 +856,7 @@ class QueryPipeline:
         
         display.header("KEYHOLE PIPELINE")
         display.status(f"Mode: {mode_str}")
-        display.status(f"Model: gemini-3-flash-preview")
+        display.status(f"Model: {run_models['ANSWER_GENERATION']}")
         display.status(f"Thinking: {run_thinking['ANSWER']}")
 
         # Track best results across all cycles
@@ -882,12 +889,13 @@ class QueryPipeline:
                     continue
                 
                 answers = await self.run_overdrive_generation_stage_async(
-                    initial_query, 
+                    initial_query,
                     best_overall_answer,
                     run_models["IMPROVEMENT"],
                     run_temps["IMPROVEMENT"],
                     run_thinking,
-                    creative_query=best_overall_query if creative_mode else None
+                    creative_query=best_overall_query if creative_mode else None,
+                    code_mode=code_mode
                 )
                 # In overdrive, evaluate against initial query (normal) or the best query from previous cycle (creative)
                 if creative_mode:
@@ -903,8 +911,7 @@ class QueryPipeline:
                     initial_query,
                     run_models["IMPROVEMENT"],
                     run_temps["IMPROVEMENT"],
-                    run_thinking,
-                    code_mode=code_mode
+                    run_thinking
                 )
                 if not improved_queries:
                     display.error("No improved queries were generated")
@@ -1050,7 +1057,7 @@ async def save_result_to_file(pipeline: 'QueryPipeline', output_dir: str, level_
         f.write(f"Query: {initial_query}\n")
         f.write(f"Overdrive Level: {level_idx}\n")
         f.write(f"Score: {score:.2f}\n")
-        f.write(f"Model: Gemini 3.0 Flash\n")
+        f.write(f"Model: {CONFIG['MODELS']['ANSWER_GENERATION']}\n")
         f.write(f"Creative Mode: {creative_mode}\n")
         f.write(f"Code Mode: {code_mode}\n")
         f.write(f"Content Type: {ext}\n")
@@ -1102,24 +1109,34 @@ async def generate_folder_name(pipeline: 'QueryPipeline', prompt: str) -> str:
     Returns:
         A sanitized folder name (3-5 words, lowercase, underscores)
     """
-    display.status("Generating folder name", Display.SYM_ARROW)
+    display.start_spinner("Generating folder name")
+    result = None
     
     try:
-        result = await pipeline._make_llm_call_async(
-            PROMPTS["FOLDER_NAME"].format(prompt=prompt),
-            temperature=0.3,
-            model_name="gemini-3-flash-preview",
-            thinking_level=None  # No thinking needed for simple task
+        result = await asyncio.wait_for(
+            pipeline._make_llm_call_async(
+                PROMPTS["FOLDER_NAME"].format(prompt=prompt),
+                temperature=0.3,
+                model_name=CONFIG["MODELS"]["IMPROVEMENT"],
+                thinking_level=None  # No thinking needed for simple task
+            ),
+            timeout=CONFIG["TIMEOUTS"]["UTILITY"]
         )
-        
-        if result:
-            # Clean up the result
-            folder_name = result.strip().lower()
-            folder_name = sanitize_folder_name(folder_name)
-            display.success(f"Output folder: {folder_name}")
-            return folder_name
+    except asyncio.TimeoutError:
+        display.stop_spinner()
+        display.warn("Folder name generation timed out; using fallback")
     except Exception as e:
+        display.stop_spinner()
         display.warn(f"Folder name generation failed: {e}")
+    else:
+        display.stop_spinner()
+    
+    if result:
+        # Clean up the result
+        folder_name = result.strip().lower()
+        folder_name = sanitize_folder_name(folder_name)
+        display.success(f"Output folder: {folder_name}")
+        return folder_name
     
     # Fallback to first three words
     cleaned = re.sub(r'[^\w\s]', '', prompt)
@@ -1151,11 +1168,14 @@ async def detect_file_extension(pipeline: 'QueryPipeline', content: str) -> str:
     sample = content[:2000] if len(content) > 2000 else content
     
     try:
-        result = await pipeline._make_llm_call_async(
-            PROMPTS["FILE_EXTENSION"].format(sample=sample),
-            temperature=0.1,
-            model_name="gemini-3-flash-preview",
-            thinking_level=None
+        result = await asyncio.wait_for(
+            pipeline._make_llm_call_async(
+                PROMPTS["FILE_EXTENSION"].format(sample=sample),
+                temperature=0.1,
+                model_name=CONFIG["MODELS"]["IMPROVEMENT"],
+                thinking_level=None
+            ),
+            timeout=CONFIG["TIMEOUTS"]["UTILITY"]
         )
         
         if result:
@@ -1167,6 +1187,8 @@ async def detect_file_extension(pipeline: 'QueryPipeline', content: str) -> str:
             # Validate it's a reasonable extension (alphanumeric, 1-10 chars after dot)
             if re.match(r'^\.[a-z0-9]{1,10}$', ext):
                 return ext
+    except asyncio.TimeoutError:
+        display.warn("File extension detection timed out; defaulting to .txt")
     except Exception as e:
         display.warn(f"File extension detection failed: {e}")
     
@@ -1219,7 +1241,7 @@ async def run_code_mode(pipeline: 'QueryPipeline', initial_query: str, overdrive
         f.write(f"Code Generation Summary\n")
         f.write(f"{'='*50}\n")
         f.write(f"Query: {initial_query}\n")
-        f.write(f"Model: Gemini 3.0 Flash\n")
+        f.write(f"Model: {CONFIG['MODELS']['ANSWER_GENERATION']}\n")
         f.write(f"Creative Mode: {creative_mode}\n")
         f.write(f"Overdrive Cycles: {overdrive_cycles}\n")
         f.write(f"Final Score: {final_score:.2f}\n")
@@ -1241,7 +1263,7 @@ async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, cre
         pipeline: Initialized QueryPipeline instance
         initial_query: The user's query to process
         creative_mode: If True, enables creative evaluation mode
-        code_mode: If True, enables code-focused prompts
+        code_mode: If True, enables code-focused overdrive prompts
     """
     # Generate folder name using LLM FIRST, before running the pipeline
     folder_name = await generate_folder_name(pipeline, initial_query)
@@ -1282,7 +1304,7 @@ async def run_comparison_mode(pipeline: 'QueryPipeline', initial_query: str, cre
         f.write(f"Comparison Summary\n")
         f.write(f"{'='*50}\n")
         f.write(f"Query: {initial_query}\n")
-        f.write(f"Model: Gemini 3.0 Flash\n")
+        f.write(f"Model: {CONFIG['MODELS']['ANSWER_GENERATION']}\n")
         f.write(f"Creative Mode: {creative_mode}\n")
         f.write(f"Code Mode: {code_mode}\n\n")
         f.write("Results:\n")
